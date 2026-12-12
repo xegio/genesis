@@ -24,6 +24,15 @@ Earlier work (the hand-built recovery stick and unattended ISO, Dec 6–8 2026) 
   saved Wi-Fi networks are copied (as iwd files) onto each VM's encrypted volume, again whenever they change
   (donkeybox-wifi-sync.path); the launcher joins them with iwd after it unlocks that volume. Nothing about Wi-Fi
   is stored on the launcher's own unencrypted partition. WPA-Enterprise networks are left out.
+- Claude on every OS (`ENABLE_CLAUDE=yes`, `CLAUDE_DESKTOP=yes`). Ubuntu: new phase "claude" installs Claude Code
+  and the Claude desktop app (beta) from Anthropic's apt repos (signing key checked against its fingerprint; Cowork's
+  QEMU/virtiofsd/kvm/vhost_vsock bits too), then checks `claude --version` in a brand-new login shell. Windows VM:
+  the ISO carries `donkeybox/install-claude.ps1`; setup puts it in the All Users Startup folder, and at each logon
+  until it has worked it runs Anthropic's `install.ps1`, adds `%USERPROFILE%\.local\bin` to the user PATH (the
+  step that had to be done by hand on the real laptop), installs the desktop app (winget `Anthropic.Claude`, else
+  the official download) and checks `claude --version` with the PATH a new shell gets. macOS VM: Setup Assistant
+  needs a person, so `EXCHANGE/DonkeyBox/install-claude-macos.command` does the same with a double-click
+  (install.sh, `~/.zprofile`, Claude.app into /Applications, check). Finished installs get the phase on the next run.
 
 ## 0.4.0-alpha (2026-12-10) – All-in-one window
 - One window you never leave: Donkey Kong is the main view (MAME's own window is pulled in), a real terminal running

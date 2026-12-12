@@ -427,6 +427,12 @@ p_winiso() {
   done
   umount "$vio"; ok "VirtIO disk + network drivers added to \$WinPEDriver\$"
 
+  if [[ ${ENABLE_CLAUDE:-yes} == yes ]]; then   # started at each logon until Claude is installed (see prep_xml.py)
+    mkdir -p "$tree/donkeybox"; cp "$REPO/scripts/claude/install-claude.ps1" "$tree/donkeybox/"
+    local nd=""; [[ ${CLAUDE_DESKTOP:-yes} == yes ]] || nd=" -NoDesktop"
+    printf '@echo off\r\nrem DonkeyBox: installs Claude Code + the Claude desktop app for this user, then does nothing.\r\nif exist "%%LOCALAPPDATA%%\\DonkeyBox\\claude-ok" exit /b 0\r\nstart "DonkeyBox: installing Claude" /min powershell.exe -NoProfile -ExecutionPolicy Bypass -File "C:\\ProgramData\\DonkeyBox\\install-claude.ps1"%s\r\n' "$nd" \
+      >"$tree/donkeybox/DonkeyBox-Claude.cmd"
+  fi
   # Newest XML you downloaded from the generator wins; otherwise the sample.
   local xml; xml=$(ls -t "$dl"/autounattend*.xml 2>/dev/null | head -1 || true)
   if [[ -n $xml ]]; then info "Using your XML: $(basename "$xml")"; else xml=$REPO/windows/autounattend.sample.xml; info "Using the sample XML"; fi
@@ -434,7 +440,7 @@ p_winiso() {
     local pw; if tm; then pw=$TEST_PASSWORD; else ask_secret pw "Windows account password"; fi
     export DONKEYBOX_WIN_PASSWORD=$pw
   fi
-  DONKEYBOX_WIN_AUTO_ACTIVATE=${WIN_AUTO_ACTIVATE:-no} python3 -I "$REPO/scripts/prep_xml.py" "$xml" "$tree/autounattend.xml" "$REPO/windows/disk-layout.fragment.xml" | tee -a "$LOG_FILE"
+  DONKEYBOX_CLAUDE=${ENABLE_CLAUDE:-yes} DONKEYBOX_WIN_AUTO_ACTIVATE=${WIN_AUTO_ACTIVATE:-no} python3 -I "$REPO/scripts/prep_xml.py" "$xml" "$tree/autounattend.xml" "$REPO/windows/disk-layout.fragment.xml" | tee -a "$LOG_FILE"
   unset DONKEYBOX_WIN_PASSWORD
 
   local efi=efi/microsoft/boot/efisys_noprompt.bin; [[ -f $tree/$efi ]] || efi=efi/microsoft/boot/efisys.bin
@@ -750,6 +756,62 @@ p_mac_install() {
 }
 
 # ------------------------------ AI workbench ------------------------------
+CLAUDE_FPR=31DDDE24DDFAB679F42D7BD2BAA929FF1A7ECACE   # Anthropic's apt signing key (code.claude.com/docs)
+claude_key() { # URL FILE: fetch a signing key, refuse it unless the fingerprint matches
+  local tmp; tmp=$(mktemp)
+  curl -fsSL "$1" -o "$tmp" || { rm -f "$tmp"; return 1; }
+  if ! gpg --show-keys --with-colons "$tmp" 2>/dev/null | grep -q "^fpr:::::::::$CLAUDE_FPR:"; then
+    rm -f "$tmp"; warn "Signing key from $1 has the wrong fingerprint: not trusting it"; return 1
+  fi
+  install -D -m 644 "$tmp" "$2"; rm -f "$tmp"
+}
+
+p_claude() {
+  # Claude Code (claude on PATH for everyone: /usr/bin/claude) and the Claude desktop app, from Anthropic's apt repos.
+  local u=$LIVE_USER
+  claude_key https://downloads.claude.ai/keys/claude-code.asc /etc/apt/keyrings/claude-code.asc \
+    || die "Couldn't get Anthropic's Claude Code signing key. Check the network and rerun: it picks up here."
+  echo "deb [signed-by=/etc/apt/keyrings/claude-code.asc] https://downloads.claude.ai/claude-code/apt/stable stable main" \
+    >/etc/apt/sources.list.d/claude-code.list
+  local cpk=(claude-code)
+  if [[ ${CLAUDE_DESKTOP:-yes} == yes ]]; then
+    if claude_key https://downloads.claude.ai/claude-desktop/key.asc /usr/share/keyrings/claude-desktop-archive-keyring.asc; then
+      echo "deb [arch=amd64,arm64 signed-by=/usr/share/keyrings/claude-desktop-archive-keyring.asc] https://downloads.claude.ai/claude-desktop/apt/stable stable main" \
+        >/etc/apt/sources.list.d/claude-desktop.list
+      # Cowork in the desktop app runs a small VM: QEMU, OVMF, virtiofsd, /dev/kvm and vhost_vsock.
+      cpk+=(claude-desktop qemu-system-x86 ovmf virtiofsd)
+    else warn "Skipping the Claude desktop app (no trusted key)"; fi
+  fi
+  run_apt "Claude package lists" update
+  run_apt "Claude Code + desktop app" install -y "${cpk[@]}"
+  if [[ ${CLAUDE_DESKTOP:-yes} == yes ]]; then
+    usermod -aG kvm "$u"
+    echo vhost_vsock >/etc/modules-load.d/donkeybox-claude.conf; modprobe vhost_vsock 2>/dev/null || true
+  fi
+  claude_check
+}
+
+claude_exchange() { # installers for the VMs on the shared disk (macOS needs a human after Setup Assistant anyway)
+  mountpoint -q /srv/exchange || return 0
+  mkdir -p /srv/exchange/DonkeyBox
+  cp "$REPO/scripts/claude/install-claude-macos.command" "$REPO/scripts/claude/install-claude.ps1" /srv/exchange/DonkeyBox/
+  ok "Claude installers for the VMs: EXCHANGE/DonkeyBox (macOS: double-click install-claude-macos.command)"
+}
+
+claude_check() { # the check step: a brand-new login shell of the desktop user must find claude
+  local v
+  if v=$(sudo -u "$LIVE_USER" -i bash -lc 'command -v claude >/dev/null && claude --version' 2>>"$LOG_FILE"); then
+    ok "Claude Code works in a fresh shell: $v ($(sudo -u "$LIVE_USER" -i bash -lc 'command -v claude'))"
+  else
+    die "claude --version failed in a fresh login shell for $LIVE_USER (see $LOG_FILE)"
+  fi
+  if [[ ${CLAUDE_DESKTOP:-yes} == yes ]]; then
+    if dpkg-query -W -f='${Status} ${Version}\n' claude-desktop 2>/dev/null | grep -q '^install ok installed'; then
+      ok "Claude desktop app installed: $(dpkg-query -W -f='${Version}' claude-desktop) (Applications > Claude; sign in on first start)"
+    else warn "Claude desktop app is not installed (Linux build is a beta)"; fi
+  fi
+}
+
 p_ai() {
   info "AI stack for this machine's GPU: $GPU_VENDOR"
   mkdir -p /etc/default/grub.d
@@ -877,6 +939,7 @@ p_cleanup() {
   grep -q donkeybox-exchange /etc/fstab || echo "PARTLABEL=donkeybox-exchange /srv/exchange exfat nosuid,nodev,noexec,uid=1000,gid=1000,nofail 0 0" >>/etc/fstab
   mountpoint -q /srv/exchange || mount /srv/exchange
   grep -q donkeybox-staging /etc/fstab && sed -i '/donkeybox-staging/d' /etc/fstab
+  [[ ${ENABLE_CLAUDE:-yes} == yes ]] && claude_exchange
   rm -f /etc/xdg/autostart/donkeybox.desktop
   # Test runs: the test password stays nowhere once the install is done.
   grep -rlZ '^TEST_PASSWORD=' /opt/donkeybox /var/lib/donkeybox /etc/donkeybox 2>/dev/null | xargs -0r sed -i '/^TEST_PASSWORD=/d'
@@ -1101,6 +1164,8 @@ installed_main() {
   quiet_desktop
   if [[ -e $(bylabel donkeybox-exchange) ]]; then
     STATE=/var/lib/donkeybox/state; LOG_FILE=/var/log/donkeybox.log; touch "$STATE"
+    # Finished before Claude was part of DonkeyBox: add it now.
+    if [[ ${ENABLE_CLAUDE:-yes} == yes ]]; then phase claude "Claude Code + desktop app" p_claude; claude_exchange; fi
     # Finished before the boot menu existed: add it now.
     if [[ $ENABLE_WINDOWS == yes || $ENABLE_MACOS == yes ]]; then
       phase launcher  "Launcher OS"  p_launcher
@@ -1118,6 +1183,7 @@ installed_main() {
   scrub_secrets
   dash_start "$STAGING/dash" 8080
   FLOORS=("VM packages")
+  [[ ${ENABLE_CLAUDE:-yes} == yes ]] && FLOORS+=("Claude Code + desktop app")
   [[ $ENABLE_AI == yes ]] && FLOORS+=("AI workbench (Lemonade, Ollama, Open WebUI, models)")
   [[ $ENABLE_WINDOWS == yes ]] && FLOORS+=("Windows VM volume + config" "Install Windows (unattended)")
   [[ $ENABLE_MACOS == yes ]] && FLOORS+=("macOS VM volume + config" "Install macOS")
@@ -1125,6 +1191,7 @@ installed_main() {
   FLOORS+=("Delete staging, create exchange")
   phase deps_host    "VM packages"                p_deps_host
   p_donkey_kong   # mandatory here too: the VM installs are the long part
+  [[ ${ENABLE_CLAUDE:-yes} == yes ]] && phase claude "Claude Code + desktop app" p_claude
   [[ $ENABLE_AI == yes ]] && phase ai          "AI workbench (Lemonade, Ollama, Open WebUI, models)" p_ai
   if [[ $ENABLE_WINDOWS == yes ]]; then
     phase win_prep     "Windows VM volume + config"   p_win_prep
